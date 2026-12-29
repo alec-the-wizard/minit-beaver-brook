@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Lifecycle and scoring.
+   Beaver Brook -- lifecycle, HUD, tutorial and audio glue.
 
    The host wraps every game in the same three-call contract:
 
@@ -8,17 +8,18 @@
      reportResult()    once, when the run ends
 
    A Minit drop is one session: load, play, result. No title screen, no "tap to
-   begin", no replay menu -- the host owns both ends.
+   begin", no replay menu -- the host owns both ends. One minute on the clock;
+   the score is the furthest lane reached, counted in jumps.
    ========================================================================== */
 import {
 	initializeSDK, getConfigValue, reportResult, loadingDone,
 } from '@minit-games/sdk';
 import {
-	createHeaderBar, showPositiveFeedback, showNeutralFeedback, preloadFeedbackFont,
-	spawnRewards, shouldShowTutorial, createTutorialOverlay,
+	createHeaderBar, showPositiveFeedback, showNeutralFeedback, showNegativeFeedback,
+	preloadFeedbackFont, shouldShowTutorial, createTutorialOverlay,
 } from '@minit-games/sdk/ui';
 
-import { createScene } from './scene.js';
+import { createWorld, ROUND_SECONDS } from './scene.js';
 import { createAudio } from './audio.js';
 
 initializeSDK();
@@ -28,167 +29,362 @@ initializeSDK();
    key to the game URL. Coerce, and keep a default so `npm run dev` and a
    direct URL still work. The keys and their bounds are declared in
    public/meta.json; the two must stay in step. */
-const POINTS_PER_TAP = Math.max(1, Number(getConfigValue('pointsPerTap', '10')) || 10);
+const SEED = (String(getConfigValue('seed', 'beaver') ?? 'beaver').trim() || 'beaver').slice(0, 64);
 const SOUND_ON = getConfigValue('sound', 'true') === 'true';
 const MUSIC_ON = getConfigValue('music', 'true') === 'true';
 
 const canvas = document.getElementById('application-canvas');
-
-/* How long a run lasts. The host owns everything either side of the run, so
-   the game ends itself on a clock rather than offering a button to press --
-   a drop is one session, and asking the player to declare it over is a menu
-   by another name. */
-const ROUND_SECONDS = 30;
+const jumpBtn = document.getElementById('jump-button');
 
 const audio = createAudio({ sound: SOUND_ON, music: MUSIC_ON });
 
-let score = 0;
-let rally = 0;          // taps since the ball last touched the grass
-let bestRally = 0;
-let taps = 0;
-let bounces = 0;
-let finished = false;
-
 /* ---- HUD -------------------------------------------------------------
-   Layout only: position with y/padding, Score on the right, secondary stats
-   on the left. The SDK ships the styling and it is meant to look the same
-   across drops, so no colours or sizes are passed. */
+   Layout only: the SDK ships the styling. Jumps on the top left, time left on
+   the top right. No purple anywhere. */
 const header = createHeaderBar({ y: 28, padding: 22 });
-const timePanel = header.addPanel({ label: 'Time', value: ROUND_SECONDS });
-const scorePanel = header.addPanel({ label: 'Score', value: 0, align: 'right' });
-
+const distancePanel = header.addPanel({ label: 'Jumps', value: 0 });
+const timePanel = header.addPanel({ label: 'Time', value: ROUND_SECONDS, align: 'right' });
 preloadFeedbackFont();
 
-/* Creating the graphics device is asynchronous, and top-level await is not
-   available at the Safari 15 target this builds for, so the rest of startup
-   lives in here. */
-async function boot() {
-	const scene = await createScene(canvas, {
-		onTap() {
-			taps++;
-			rally++;
-			if (rally > bestRally) { bestRally = rally; }
-				audio.tap();
+/* ---- session state ---------------------------------------------------- */
+let world = null;
+let finished = false;
+let ready = false;
+let elapsed = 0;
+let remaining = ROUND_SECONDS;
+let shownSecond = ROUND_SECONDS;
+let halfwayShown = false;
 
-			// One flying icon per point, not one per scoring event -- spawnRewards
-			// clusters big payouts into 5 / 25 / 125 denominations so the HUD stays
-			// readable. The score only moves when the icons land.
-			const at = scene.ballScreen();
-			spawnRewards(POINTS_PER_TAP, {
-				start: { x: at.x, y: at.y },
-				target: scorePanel.getPosition(),
-				onAllArrive: () => {
-					score += POINTS_PER_TAP;
-					scorePanel.setValue(score, { animate: true });
-				},
+let score = 0;
+let jumps = 0;
+let specialJumps = 0;
+let splashes = 0;
+let riverStreak = 0;
+let bestRiverStreak = 0;
+
+/* ---- input: any touch on the screen jumps --------------------------------
+   The JUMP bar is a visual affordance, not a hit target: every pointerdown on
+   the screen (canvas, bar, anywhere) makes the beaver jump and wakes audio on
+   the first gesture. After the second jump the bar is dismissed and slides
+   down off-screen; the same whole-screen tap keeps working. */
+let jumpBtnGone = false;
+
+function unlockAudio() {
+	if (audio) { audio.unlock(); }
+}
+
+function dismissJumpButton() {
+	if (jumpBtnGone) { return; }
+	jumpBtnGone = true;
+	clearButtonHint();
+	jumpBtn.classList.remove('pressed');
+	jumpBtn.classList.add('away');
+	setTimeout(() => { jumpBtn.classList.add('gone'); }, 380);
+}
+
+function onPointerDown(e) {
+	if (e.pointerType === 'mouse' && e.button !== 0) { return; }
+	unlockAudio();
+	if (!jumpBtnGone) { jumpBtn.classList.add('pressed'); }
+	if (finished || !world) { return; }
+	world.tryJump();
+}
+function onPointerRelease() {
+	jumpBtn.classList.remove('pressed');
+}
+window.addEventListener('pointerdown', onPointerDown, { passive: true });
+window.addEventListener('pointerup', onPointerRelease, { passive: true });
+window.addEventListener('pointercancel', onPointerRelease, { passive: true });
+window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+/* ---- gesture-only tutorial (Minit SDK: highlight rings + pointing fingers)
+   No dialog, no pill: rings mark the JUMP button / the log to aim for and
+   fingers point the way.
+     'button' -> ring + tapping finger on JUMP until the first hop
+     'intro'  -> nothing; the three opening grass lanes are the practice
+     'river'  -> on the last grass lane (the JUMP bar has already slid away):
+                 ring on the best log ahead + a finger tapping under the beaver
+     'ride'   -> briefly after the first log landing: ring around the beaver
+                 + two fingers pointing left and right (the log carries you) */
+let tut = null;
+
+const uiScale = () => Math.max(0.8, Math.min(1.3, window.innerWidth / 390));
+
+function ensureButtonHint() {
+	if (!tut || jumpBtnGone) { return; }
+	const s = uiScale();
+	const r = jumpBtn.getBoundingClientRect();
+	const cx = r.left + r.width / 2;
+	if (!tut.btnRing) {
+		tut.btnRing = tut.overlay.highlight({
+			x: cx, y: r.top + r.height / 2, radius: Math.max(46, Math.min(66 * s, r.height * 0.62)),
+			strokeMax: 7, periodMs: 1400,
+		});
+	}
+	if (!tut.btnFinger) {
+		tut.btnFinger = tut.overlay.showFinger({
+			x: cx, y: r.top + 2, direction: 'down', gesture: 'tap',
+			fontSize: Math.round(78 * s), hoverOffsetPx: 8,
+		});
+	}
+}
+
+function updateButtonHint() {
+	if (!tut || !tut.btnRing) { return; }
+	const r = jumpBtn.getBoundingClientRect();
+	const cx = r.left + r.width / 2;
+	tut.btnRing.setPosition(cx, r.top + r.height / 2);
+	tut.btnFinger.setPosition(cx, r.top + 2);
+}
+
+function clearButtonHint() {
+	if (!tut) { return; }
+	if (tut.btnRing) { tut.btnRing.remove(); tut.btnRing = null; }
+	if (tut.btnFinger) { tut.btnFinger.remove(); tut.btnFinger = null; }
+}
+
+function clearLogRing() {
+	if (!tut) { return; }
+	if (tut.logRing) { tut.logRing.remove(); tut.logRing = null; }
+}
+
+function clearTapFinger() {
+	if (!tut) { return; }
+	if (tut.tapFinger) { tut.tapFinger.remove(); tut.tapFinger = null; }
+}
+
+function enterRiverPhase() {
+	if (!tut || tut.phase !== 'intro') { return; }
+	tut.phase = 'river';
+	if (jumpBtnGone) {
+		// the bar has slid away: point a tapping finger at the beaver itself
+		if (!tut.tapFinger) {
+			tut.tapFinger = tut.overlay.showFinger({
+				x: 0, y: 0, direction: 'up', gesture: 'tap',
+				fontSize: Math.round(72 * uiScale()), hoverOffsetPx: 10,
 			});
+		}
+	} else {
+		ensureButtonHint();
+	}
+	if (!tut.logRing) {
+		tut.logRing = tut.overlay.highlight({
+			x: 0, y: 0, radius: 42 * uiScale(), strokeMax: 6, periodMs: 1450,
+		});
+	}
+}
 
-			// Feedback belongs on moments the player feels, not on every tap.
-			if (rally === 3) { showPositiveFeedback('Rally x3!'); }
-			else if (rally === 6) { showPositiveFeedback('Rally x6!'); }
-			else if (rally >= 10 && rally % 5 === 0) { showPositiveFeedback(`Rally x${rally}!`); }
-		},
+function enterRideHint() {
+	if (!tut || tut.phase === 'ride' || tut.phase === 'done' || tut.rideShown) { return; }
+	tut.phase = 'ride';
+	tut.rideShown = true;
+	tut.rideT = 0;
+	clearButtonHint();
+	clearLogRing();
+	clearTapFinger();
+	const s = uiScale();
+	const p = world.playerScreen();
+	tut.beaverRing = tut.overlay.highlight({
+		x: p.x, y: p.y, radius: 56 * s, strokeMax: 7, periodMs: 1400,
+	});
+	tut.leftFinger = tut.overlay.showFinger({
+		x: p.x - 92 * s, y: p.y + 6, direction: 'left', gesture: 'tap',
+		fontSize: Math.round(62 * s), hoverOffsetPx: 6,
+	});
+	tut.rightFinger = tut.overlay.showFinger({
+		x: p.x + 92 * s, y: p.y + 6, direction: 'right', gesture: 'tap',
+		fontSize: Math.round(62 * s), hoverOffsetPx: 6,
+	});
+}
 
-		onBounce(strength) {
-			// A ball settling onto the grass produces a long tail of ever-smaller
-			// bounces; counting all of them makes the end-of-run stat meaningless.
-			if (strength > 0.12) { bounces++; }
-			audio.bounce();
-			if (rally >= 3) { showNeutralFeedback('Rally Lost'); }
-			rally = 0;
+function finishTutorial() {
+	if (!tut || tut.done) { return; }
+	tut.done = true;
+	tut.phase = 'done';
+	try { tut.overlay.destroy(); } catch { /* already gone */ }
+	tut.btnRing = tut.btnFinger = tut.logRing = tut.tapFinger = null;
+	tut.beaverRing = tut.leftFinger = tut.rightFinger = null;
+}
+
+function updateTutorial(dt) {
+	if (!tut || tut.done || !world) { return; }
+	if (tut.phase === 'intro') {
+		const st = world.getState();
+		if (st.state === 'idle' && st.lane === 3 && st.laneType === 'grass' && st.nextType === 'river') {
+			enterRiverPhase();
+		}
+		return;
+	}
+	if (tut.phase === 'river') {
+		const st = world.getState();
+		const splashing = st.state === 'splash';
+		if (tut.tapFinger) {
+			// the button is gone: the finger taps beneath the beaver instead
+			tut.tapFinger.container.style.visibility = splashing ? 'hidden' : 'visible';
+			if (!splashing) {
+				const p = world.playerScreen();
+				const fs = 72 * uiScale();
+				// the SDK finger glyph is drawn to the right of its anchor, so
+				// nudge it left to sit centred beneath the beaver
+				tut.tapFinger.setPosition(p.x - 0.38 * fs, p.y + 34 * uiScale());
+			}
+		} else {
+			updateButtonHint();
+		}
+		const pos = splashing ? null : world.targetLogScreen(elapsed);
+		if (pos) {
+			tut.logRing.container.style.visibility = 'visible';
+			tut.logRing.setPosition(pos.x, pos.y);
+		} else if (tut.logRing) {
+			tut.logRing.container.style.visibility = 'hidden';
+		}
+		return;
+	}
+	if (tut.phase === 'ride') {
+		tut.rideT += dt;
+		const s = uiScale();
+		const p = world.playerScreen();
+		tut.beaverRing.setPosition(p.x, p.y);
+		tut.leftFinger.setPosition(p.x - 92 * s, p.y + 6);
+		tut.rightFinger.setPosition(p.x + 92 * s, p.y + 6);
+		if (tut.rideT > 2.4) { finishTutorial(); }
+	}
+}
+
+/* ---- world callbacks ---------------------------------------------------- */
+function handleJumpStart(special) {
+	jumps++;
+	if (special) { specialJumps++; }
+	// the bar is only needed for the first two hops; then it slides off-screen
+	// and the whole screen becomes the jump button
+	if (jumps === 2) { dismissJumpButton(); }
+	if (audio) { audio.jump(special); }
+	if (tut && !tut.done) {
+		if (tut.phase === 'button') {
+			clearButtonHint();
+			tut.phase = 'intro';
+		} else if (tut.phase === 'ride') {
+			finishTutorial();
+		}
+	}
+}
+
+function handleLand(surface, info) {
+	if (audio) { audio.land(surface); }
+	if (surface === 'log') {
+		riverStreak++;
+		if (riverStreak > bestRiverStreak) { bestRiverStreak = riverStreak; }
+		enterRideHint();
+	} else if (info.checkpoint) {
+		if (audio) { audio.checkpoint(); }
+		showPositiveFeedback('Safe!');
+	}
+}
+
+function handleSplash() {
+	splashes++;
+	riverStreak = 0;
+	if (audio) { audio.splash(); }
+	showNegativeFeedback('Splash!');
+}
+
+/* ---- ending the run ------------------------------------------------------ */
+function endGame() {
+	if (finished) { return; }
+	finished = true;
+	timePanel.setValue(0);
+	finishTutorial();
+	jumpBtn.classList.add('finished');
+	jumpBtn.classList.remove('pressed');
+	if (audio) { audio.finish(); }
+
+	// flavorText: one memorable detail of the run, never the score again.
+	let flavorText;
+	if (jumps === 0) {
+		flavorText = `Stayed on the bank wearing the ${world.hatName}`;
+	} else if (bestRiverStreak >= 3) {
+		flavorText = `Longest river ride: ${bestRiverStreak} jumps in a row`;
+	} else if (splashes === 0) {
+		flavorText = `Never splashed, wearing the ${world.hatName}`;
+	} else {
+		flavorText = `Splashed ${splashes} time${splashes === 1 ? '' : 's'} wearing the ${world.hatName}`;
+	}
+
+	// Persisting anything non-empty retires the tutorial for this player;
+	// shouldShowTutorial() reads the same slot.
+	reportResult(score, { flavorText: flavorText.slice(0, 64), userData: 'played' });
+
+	// The host overlays its result screen and takes focus -- nothing left to render.
+	world.app.timeScale = 0;
+}
+
+/* ---- boot ---------------------------------------------------------------- */
+async function boot() {
+	world = await createWorld(canvas, {
+		seed: SEED,
+		onScore(next) {
+			score = next;
+			distancePanel.setValue(score, { animate: true });
+			if (audio) { audio.score(); }
 		},
+		onJumpStart: handleJumpStart,
+		onLand: handleLand,
+		onSplash: handleSplash,
 	});
 
-	const app = scene.app;
+	const app = world.app;
 
-	/* ---- input -----------------------------------------------------------
-	   Pointer events cover touch and mouse from one path, so the game is testable
-	   on a desktop and correct on the phone it ships to. No hover, no keyboard --
-	   neither exists on the device this runs on. */
-	canvas.addEventListener('pointerdown', (e) => {
-		if (finished) { return; }
-		// The gesture that starts the game is also the one that unlocks audio: a
-		// context resumed outside a gesture stays suspended, and everything played
-		// into it is discarded rather than queued.
-		audio.unlock();
-		const rect = canvas.getBoundingClientRect();
-		scene.tryHit(e.clientX - rect.left, e.clientY - rect.top);
-	}, { passive: true });
-
-	/* ---- ending the run --------------------------------------------------- */
-	function endGame() {
-		if (finished) { return; }
-		finished = true;
-		timePanel.setValue(0);
-		audio.finish();
-
-		// flavorText is a session moment rendered by the host beneath the score --
-		// never the score again, and never drawn in-game.
-		const flavorText = bestRally >= 3
-			? `Best rally: ${bestRally} taps without a bounce`
-			: `${bounces} bounce${bounces === 1 ? '' : 's'} off the grass`;
-
-		// Persisting anything non-empty retires the tutorial for this player;
-		// shouldShowTutorial() reads the same slot.
-		reportResult(score, { flavorText, userData: 'played' });
-
-		// The host overlays its result screen and takes focus, so there is nothing
-		// left worth rendering.
-		app.timeScale = 0;
-	}
-
-	/* ---- tutorial ---------------------------------------------------------
-	   Gated by the host's userData: a returning player has a value stored and
-	   never sees it again. Gesture over text -- a finger on the ball says "tap
-	   this" faster than a sentence does. */
-	let tutorial = null;
-	let tutorialFinger = null;
 	if (shouldShowTutorial()) {
-		tutorial = createTutorialOverlay({ container: document.body });
-		tutorialFinger = tutorial.showFinger({ x: 0, y: 0 });
-		canvas.addEventListener('pointerdown', () => {
-			if (tutorial) { tutorial.destroy(); tutorial = null; tutorialFinger = null; }
-		}, { once: true, passive: true });
+		tut = {
+			overlay: createTutorialOverlay({ container: document.body, zIndex: 9500 }),
+			phase: 'button',
+			btnRing: null, btnFinger: null, logRing: null, tapFinger: null,
+			beaverRing: null, leftFinger: null, rightFinger: null,
+			rideT: 0, rideShown: false, done: false,
+		};
+		ensureButtonHint();
 	}
 
-	/* ---- frame -----------------------------------------------------------
-	   PlayCanvas drives its own loop, so the game hangs off its update event
-	   rather than a requestAnimationFrame of its own. */
-	let ready = false;
-	let remaining = ROUND_SECONDS;
-	let shownSecond = ROUND_SECONDS;
+	// Small read-only handle for QA / automated checks of a built drop.
+	window.__beaverBrook = {
+		world: () => world,
+		jump: () => (world && !finished ? world.tryJump() : false),
+		getState: () => ({
+			...world.getState(), score, remaining, elapsed, finished, jumps, specialJumps,
+			splashes, bestRiverStreak, seed: SEED, tutorialPhase: tut ? tut.phase : 'off',
+			tutorialDone: tut ? tut.done : true,
+		}),
+	};
 
 	app.on('update', (dt) => {
 		if (ready && !finished) {
-			// A looser clamp than the physics one below: sharing that 1/20 s cap
-			// makes every slow frame quietly donate time back to the player, and
-			// a 30 s round measurably overruns. This still absorbs the jump after
-			// a background, since update does not run while the page is hidden.
-			remaining -= Math.min(dt, 0.5);
-			// Only rewrite the panel on a whole-second boundary.
+			// A looser clamp than the simulation step: a slow frame must not hand
+			// time back to the player, but a backgrounded tab returns a huge delta.
+			elapsed = Math.min(ROUND_SECONDS, elapsed + Math.min(dt, 0.5));
+			remaining = ROUND_SECONDS - elapsed;
 			const whole = Math.max(0, Math.ceil(remaining));
 			if (whole !== shownSecond) {
 				shownSecond = whole;
 				timePanel.setValue(whole);
 				if (whole === 10) { showNeutralFeedback('10s Left!'); }
 			}
+			if (elapsed >= ROUND_SECONDS / 2 && !halfwayShown) {
+				halfwayShown = true;
+				showNeutralFeedback('Halfway!');
+			}
 			if (remaining <= 0) { endGame(); }
 		}
 
-		// Clamp: a backgrounded tab returns with a huge delta, which would
-		// teleport the ball through the ground on the first frame back.
-		scene.step(Math.min(dt, 1 / 20));
-
-		if (tutorialFinger) {
-			const at = scene.ballScreen();
-			tutorialFinger.setPosition(at.x, at.y + 40);
+		const simDt = finished ? 0 : Math.min(dt, 0.05);
+		if (world && !finished) {
+			world.step(simDt, elapsed);
+			updateTutorial(simDt);
 		}
 
 		if (!ready) {
 			ready = true;
-			// The app holds a loading screen over the WebView until this fires, so
-			// it goes as soon as there is a real frame -- not on a timer, and never
-			// behind a start button.
+			// The app holds a loading screen until this fires: go as soon as there
+			// is a real interactive frame, never behind a start button.
 			loadingDone();
 		}
 	});

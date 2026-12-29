@@ -1,6 +1,9 @@
 node_modules/
 dist/
-# The CC0 source pack tools/gen-music.mjs downloads (~47 MB). Regenerated on
-# demand; src/assets/music.js is the committed output.
+# Local previews (the generated WAV of the music and other scratch output).
+# src/assets/music.js and src/assets/models.js are the committed outputs.
 .cache/
 .DS_Store
+
+# Blender's rolling save backups (assets/blender/beaver_brook.blend is the source)
+assets/blender/*.blend1

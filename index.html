@@ -1,13 +1,15 @@
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
-<title>Bouncy Ball</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>Beaver Brook</title>
+<link rel="icon" href="data:," />
 
 <style>
 	:root { color-scheme: dark; }
 	html, body {
 		margin: 0;
+		width: 100%;
 		height: 100%;
-		background: #0d1b2a;
+		background: #0c2c34;
 		overflow: hidden;
 		/* Touch is the only input, and the browser's own gestures are all
 		   unwanted: double-tap zoom eats fast repeat taps, and the overscroll
@@ -18,8 +20,82 @@
 		user-select: none;
 		-webkit-tap-highlight-color: transparent;
 	}
-	#application-canvas { display: block; width: 100%; height: 100%; outline: none; }
+	#application-canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
 
+	/* The JUMP bar: full width, square corners, flush with the bottom edge.
+	   It is a visual affordance only -- every pointerdown on the screen jumps
+	   (see src/main.js), so the bar ignores pointer events itself. After the
+	   second jump it slides down, away from the screen. Palette stays in the
+	   warm amber/brown family -- no purple. */
+	#jump-button {
+		position: fixed;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		width: 100%;
+		margin: 0;
+		box-sizing: border-box;
+		height: clamp(88px, 16.5vh, 132px);
+		padding: 0 0 env(safe-area-inset-bottom, 0px);
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.34em;
+		border: 0;
+		border-top: 4px solid #fff2b0;
+		border-radius: 0;
+		background: linear-gradient(180deg, #ffe066 0%, #ffc02f 44%, #f5951c 100%);
+		box-shadow: inset 0 -9px 0 #c96c12, inset 0 2px 0 rgba(255, 255, 255, 0.55),
+			0 -8px 22px rgba(6, 26, 30, 0.38);
+		color: #3a220c;
+		font-family: 'Lato', 'Trebuchet MS', 'Segoe UI', system-ui, sans-serif;
+		font-weight: 900;
+		font-size: clamp(30px, 8.2vh, 46px);
+		letter-spacing: 0.12em;
+		line-height: 1;
+		text-transform: uppercase;
+		text-shadow: 0 2px 0 rgba(255, 255, 255, 0.35);
+		cursor: default;
+		outline: none;
+		touch-action: none;
+		pointer-events: none;
+		-webkit-appearance: none;
+		appearance: none;
+		z-index: 8000;
+		transition: transform 0.34s cubic-bezier(0.45, 0, 1, 0.65);
+		will-change: transform;
+	}
+	#jump-button.away {
+		transform: translateY(115%);
+	}
+	#jump-button.gone {
+		visibility: hidden;
+	}
+	#jump-button .jump-chevron {
+		display: inline-block;
+		width: 0;
+		height: 0;
+		border-left: 0.4em solid transparent;
+		border-right: 0.4em solid transparent;
+		border-bottom: 0.5em solid #3a220c;
+		transform: translateY(-0.06em);
+		filter: drop-shadow(0 2px 0 rgba(255, 255, 255, 0.3));
+	}
+	/* Pressed state is class-driven (pointer events), not :hover -- touch
+	   screens have no hover. Content shifts down inside the fixed-height bar
+	   so the button never lifts off the bottom edge. */
+	#jump-button.pressed {
+		padding-top: 6px;
+		background: linear-gradient(180deg, #f6ce55 0%, #f3ae25 44%, #de8415 100%);
+		box-shadow: inset 0 -4px 0 #b9610f, inset 0 2px 0 rgba(255, 255, 255, 0.35),
+			0 -4px 12px rgba(6, 26, 30, 0.35);
+	}
+	#jump-button.finished {
+		filter: saturate(0.5) brightness(0.76);
+	}
+	@media (max-height: 520px) {
+		#jump-button { height: 74px; font-size: 28px; }
+	}
 </style>
 
 <script>
@@ -174,4 +250,7 @@
 </script>
 
 <canvas id="application-canvas"></canvas>
+<button id="jump-button" type="button" aria-label="Jump">
+	<span class="jump-chevron" aria-hidden="true"></span><span class="jump-text">Jump</span>
+</button>
 <script type="module" src="/src/main.js"></script>
